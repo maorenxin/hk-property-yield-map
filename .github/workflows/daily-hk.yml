@@ -268,14 +268,27 @@ jobs:
             const idToken = await core.getIDToken();
             const owner = context.repo.owner;
             const repo = context.repo.repo;
-            const buildVersion = `${context.sha}-${context.runId}-${context.runAttempt}`;
-            const created = await github.request('POST /repos/{owner}/{repo}/pages/deployments', {
-              owner,
-              repo,
-              artifact_id: artifactId,
-              pages_build_version: buildVersion,
-              oidc_token: idToken,
-            });
+            const buildVersion = process.env.GITHUB_SHA;
+            let created;
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              try {
+                created = await github.request('POST /repos/{owner}/{repo}/pages/deployments', {
+                  owner,
+                  repo,
+                  artifact_id: artifactId,
+                  pages_build_version: buildVersion,
+                  oidc_token: idToken,
+                });
+                break;
+              } catch (error) {
+                if (error.status !== 404 || attempt === 3) {
+                  throw error;
+                }
+                core.warning(`Pages deployment POST failed (${error.status}); retrying ${attempt}/3`);
+                await new Promise(resolve => setTimeout(resolve, 5000));
+              }
+            }
+            if (!created) throw new Error('Pages deployment POST did not return a response');
             const deployment = created.data;
             const deploymentId = deployment.id || deployment.status_url?.split('/')?.pop();
             if (!deploymentId) throw new Error('Pages deployment did not return an id');
