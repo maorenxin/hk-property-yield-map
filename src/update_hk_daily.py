@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 
+from daily_freshness import require_fresh
 from normalize_centaline_transactions import parse_record
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -122,23 +123,55 @@ def fetch_slice(
     for page_no in range(pages):
         offset = page_no * PAGE_SIZE
         fp = raw_dir / f"p{offset:05d}.json.gz"
-        if fp.exists() and fp.stat().st_size > 100:
-            with gzip.open(fp, "rt", encoding="utf-8") as fh:
-                blob = json.load(fh)
-        else:
-            payload = dict(count_payload)
-            payload.update({"offset": offset, "size": PAGE_SIZE})
-            body = request_json(session, payload)
-            blob = {
-                "request": payload,
-                "response_count": body.get("count"),
-                "retrieved_at": pd.Timestamp.now(tz="Asia/Hong_Kong").isoformat(timespec="seconds"),
-                "data": body.get("data") or [],
-            }
-            raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        while True:
+            from_cache = fp.exists() and fp.stat().st_size > 100
+            if from_cache:
+                try:
+                    with gzip.open(fp, "rt", encoding="utf-8") as fh:
+                        blob = json.load(fh)
+                    if not isinstance(blob, dict) or not isinstance(blob.get("data"), list):
+                        raise ValueError("invalid cached page shape")
+                except (OSError, EOFError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+                    fp.unlink()
+                    continue
+            else:
+                payload = dict(count_payload)
+                payload.update({"offset": offset, "size": PAGE_SIZE})
+                body = request_json(session, payload)
+                blob = {
+                    "request": payload,
+                    "response_count": body.get("count"),
+                    "retrieved_at": pd.Timestamp.now(tz="Asia/Hong_Kong").isoformat(timespec="seconds"),
+                    "data": body.get("data") or [],
+                }
+                raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            page_rows = blob.get("data") or []
+            expected_rows = min(PAGE_SIZE, max(count - offset, 0))
+            cached_count_raw = blob.get("response_count", blob.get("count"))
+            try:
+                cached_count = int(cached_count_raw) if cached_count_raw is not None else None
+            except (TypeError, ValueError):
+                cached_count = None
+            complete = len(page_rows) == expected_rows
+            count_matches = cached_count == count
+            if complete and count_matches:
+                break
+            if from_cache:
+                fp.unlink()
+                continue
+            if not complete:
+                raise RuntimeError(
+                    f"{post_type} {start}..{end} page at offset {offset} returned "
+                    f"{len(page_rows)} rows, expected {expected_rows} (count={count})"
+                )
+            raise RuntimeError(
+                f"{post_type} {start}..{end} page at offset {offset} has "
+                f"count={cached_count_raw}, current count={count}"
+            )
+        if not from_cache:
             fp.write_bytes(gzip.compress(raw, compresslevel=9, mtime=0))
             time.sleep(pace + random.uniform(0, 0.15))
-        rows.extend(blob.get("data") or [])
+        rows.extend(page_rows)
         raw_bytes = fp.read_bytes()
         manifest_rows.append(
             {
@@ -195,6 +228,29 @@ def build_dataframe(records: list[dict]) -> pd.DataFrame:
     return df
 
 
+MIN_RECORDS_PER_SIDE = 10
+
+
+def validate_fresh_frames(
+    frames: dict[str, pd.DataFrame], snapshot: date, max_lag_days: int = 1
+) -> dict[str, str]:
+    """Validate each transaction side and return its accepted cutoff dates."""
+    cutoffs: dict[str, str] = {}
+    for post_type, side in frames.items():
+        if side.empty or "analysis_date" not in side.columns:
+            raise RuntimeError(
+                f"Centaline returned only 0 dated {post_type} records; refusing to publish"
+            )
+        dated = side["analysis_date"].dropna()
+        if len(dated) < MIN_RECORDS_PER_SIDE:
+            raise RuntimeError(
+                f"Centaline returned only {len(dated)} dated {post_type} records; refusing to publish"
+            )
+        cutoff = require_fresh(dated.max(), snapshot, max_lag_days)
+        cutoffs[post_type] = cutoff.isoformat()
+    return cutoffs
+
+
 def merge_frames(base: pd.DataFrame, fresh: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     if fresh.empty:
         return base, 0
@@ -226,6 +282,7 @@ def main() -> int:
     parser.add_argument("--days", type=int, default=30)
     parser.add_argument("--chunk-days", type=int, default=7)
     parser.add_argument("--pace", type=float, default=1.0)
+    parser.add_argument("--max-lag-days", type=int, default=1)
     parser.add_argument("--base-parquet", type=Path, default=LATEST_PARQUET)
     parser.add_argument("--out", type=Path, default=LATEST_PARQUET)
     args = parser.parse_args()
@@ -239,6 +296,7 @@ def main() -> int:
     all_records: list[dict] = []
     source_counts: dict[str, int] = {}
 
+    fresh_by_type: dict[str, pd.DataFrame] = {}
     for post_type in ("Sale", "Rent"):
         records: list[dict] = []
         for start, end in date_slices(snapshot, args.days, args.chunk_days):
@@ -247,6 +305,7 @@ def main() -> int:
         unique = {str(r.get("id")): r for r in records if r.get("id")}
         source_counts[post_type] = len(unique)
         all_records.extend(unique.values())
+        fresh_by_type[post_type] = build_dataframe(list(unique.values()))
         print(f"{post_type}: {len(unique):,} unique records", flush=True)
 
     fresh = build_dataframe(all_records)
@@ -262,12 +321,18 @@ def main() -> int:
         raise RuntimeError("merged transaction table has duplicate source_record_id values")
     if len(fresh) < 10:
         raise RuntimeError(f"daily refresh returned only {len(fresh)} records; refusing to publish")
+    fresh_date_max_by_type = validate_fresh_frames(fresh_by_type, snapshot, args.max_lag_days)
+    require_fresh(fresh["analysis_date"].max(), snapshot, args.max_lag_days)
+    fresh_date_max = min(date.fromisoformat(x) for x in fresh_date_max_by_type.values()).isoformat()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     merged.to_parquet(args.out, index=False)
     summary = {
         "generated_at": datetime.now(ZoneInfo("Asia/Hong_Kong")).isoformat(timespec="seconds"),
         "snapshot": snapshot.isoformat(),
         "window_days": args.days,
+        "max_lag_days": args.max_lag_days,
+        "fresh_date_max": fresh_date_max,
+        "fresh_date_max_by_type": fresh_date_max_by_type,
         "source_unique_records": source_counts,
         "base_records": int(len(base)),
         "fresh_records": int(len(fresh)),

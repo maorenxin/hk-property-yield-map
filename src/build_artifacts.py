@@ -56,6 +56,14 @@ GENERATED_AT = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="secon
 BUILD_TAG = GENERATED_AT[:16].replace("-", "").replace("T", "").replace(":", "")  # 资源缓存键
 
 
+def fresh_map_metadata(corpus: dict) -> dict:
+    """Return the freshness fields consumed by the daily guard."""
+    return {
+        "fresh_date_max": corpus.get("fresh_date_max"),
+        "fresh_date_max_by_type": corpus.get("fresh_date_max_by_type"),
+    }
+
+
 def sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -809,6 +817,7 @@ def build_report(region: pd.DataFrame, validations: list[dict], provenance: dict
         "build": BUILD_TAG,
         "window": f"{WINDOW_START} ~ {SNAPSHOT}（滚动12个月）",
         "full_window": f"{corpus.get('date_min')} ~ {corpus.get('date_max')}",
+        **fresh_map_metadata(corpus),
         "buildings": [{k: _clean(v) for k, v in b.items()} for b in map_buildings],
         "estates": [{k: _clean(v) for k, v in e.items()} for e in map_estates],
         "districts": {

@@ -34,6 +34,8 @@ jobs:
     outputs:
       run: ${{ steps.check.outputs.run }}
     steps:
+      - uses: actions/checkout@v4
+
       - name: Check whether today is already published
         id: check
         env:
@@ -51,10 +53,14 @@ jobs:
           import json
           import os
           import subprocess
+          import sys
           import time
           import urllib.request
           from datetime import datetime
           from zoneinfo import ZoneInfo
+
+          sys.path.insert(0, "src")
+          from daily_freshness import is_fresh, map_fresh_cutoff, should_refresh
 
           hk = ZoneInfo("Asia/Hong_Kong")
           today = datetime.now(hk).date()
@@ -64,6 +70,7 @@ jobs:
           run = True
           build_date = None
           asset_date = None
+          data_date = None
 
           try:
               req = urllib.request.Request(
@@ -76,6 +83,7 @@ jobs:
               build = str(payload.get("build", ""))
               if len(build) >= 8:
                   build_date = datetime.strptime(build[:8], "%Y%m%d").date()
+              data_date = map_fresh_cutoff(payload, today=today)
           except Exception as exc:
               print(f"pages check unavailable; will run: {exc}")
 
@@ -95,8 +103,9 @@ jobs:
           except Exception as exc:
               print(f"release check unavailable; will run: {exc}")
 
-          run = not (build_date == today and asset_date == today)
-          print(f"today={today} build_date={build_date} asset_date={asset_date} run={run}")
+          fresh = is_fresh(data_date, today, max_lag_days=1)
+          run = should_refresh(today=today, build_date=build_date, asset_date=asset_date, data_date=data_date, max_lag_days=1)
+          print(f"today={today} build_date={build_date} asset_date={asset_date} data_date={data_date} fresh={fresh} run={run}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               output.write(f"run={'true' if run else 'false'}\n")
           PY
