@@ -47,6 +47,8 @@ HEADERS = {
     "Connection": "close",
 }
 PAGE_SIZE = 100
+DAY_ENUM = "Day30"
+DAILY_QUERY_VERSION = "day30-v1"
 RETRIES = 5
 
 
@@ -79,6 +81,29 @@ def request_json(session: requests.Session, payload: dict, timeout: int = 60) ->
     raise RuntimeError(f"Centaline request failed after {RETRIES} attempts: {last_error}")
 
 
+def validate_window_args(days: int, chunk_days: int) -> None:
+    if not 1 <= days <= 30:
+        raise ValueError("--days must be between 1 and 30 when using Day30")
+    if chunk_days < 1:
+        raise ValueError("--chunk-days must be at least 1")
+
+
+def validate_snapshot_window(snapshot: date, today: date, days: int) -> None:
+    """Keep the complete requested window inside the server-side Day30 window."""
+    earliest = today - timedelta(days=29)
+    window_start = snapshot - timedelta(days=max(days - 1, 0))
+    if window_start < earliest or snapshot > today:
+        raise ValueError(
+            f"--snapshot/--days request window {window_start}..{snapshot} "
+            f"must be within the current Day30 window ({earliest}..{today})"
+        )
+
+
+def raw_slice_dir(raw_root: Path, post_type: str, start: date, end: date) -> Path:
+    """Keep caches namespaced by the API query version and window."""
+    return raw_root / DAILY_QUERY_VERSION / post_type.lower() / f"{start}_{end}"
+
+
 def date_slices(end: date, days: int, chunk_days: int) -> list[tuple[date, date]]:
     """Return inclusive [start, end] slices, oldest first."""
     start = end - timedelta(days=max(days - 1, 0))
@@ -100,7 +125,9 @@ def fetch_slice(
     pace: float,
 ) -> list[dict]:
     count_payload = {
-        "day": "",
+        # Recent Sale data is returned reliably only when the rolling-day
+        # enum is present; an empty day plus a recent range can be empty.
+        "day": DAY_ENUM,
         "sort": "InsOrRegDate",
         "order": "Descending",
         "offset": 0,
@@ -118,6 +145,21 @@ def fetch_slice(
             "reduce --chunk-days so the API's 10,000-row offset cap is not crossed"
         )
     raw_dir.mkdir(parents=True, exist_ok=True)
+    if count == 0:
+        pd.DataFrame([{
+            "post_type": post_type,
+            "day": DAY_ENUM,
+            "query_version": DAILY_QUERY_VERSION,
+            "start": str(start),
+            "end": str(end),
+            "offset": 0,
+            "count": 0,
+            "file": "",
+            "bytes": 0,
+            "sha256": "",
+            "status": "empty",
+        }]).to_csv(raw_dir / "manifest.csv", index=False)
+        raise RuntimeError(f"{post_type} {start}..{end} returned zero records; refusing incomplete window")
     rows: list[dict] = []
     manifest_rows: list[dict] = []
     for page_no in range(pages):
@@ -176,6 +218,8 @@ def fetch_slice(
         manifest_rows.append(
             {
                 "post_type": post_type,
+                "day": DAY_ENUM,
+                "query_version": DAILY_QUERY_VERSION,
                 "start": str(start),
                 "end": str(end),
                 "offset": offset,
@@ -288,8 +332,16 @@ def main() -> int:
     args = parser.parse_args()
     args.base_parquet = args.base_parquet.resolve()
     args.out = args.out.resolve()
+    try:
+        validate_window_args(args.days, args.chunk_days)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     snapshot = date.fromisoformat(args.snapshot)
+    try:
+        validate_snapshot_window(snapshot, hk_today(), args.days)
+    except ValueError as exc:
+        parser.error(str(exc))
     raw_root = RAW_ROOT / snapshot.isoformat()
     raw_root.mkdir(parents=True, exist_ok=True)
     session = requests.Session()
@@ -300,7 +352,7 @@ def main() -> int:
     for post_type in ("Sale", "Rent"):
         records: list[dict] = []
         for start, end in date_slices(snapshot, args.days, args.chunk_days):
-            slice_dir = raw_root / post_type.lower() / f"{start}_{end}"
+            slice_dir = raw_slice_dir(raw_root, post_type, start, end)
             records.extend(fetch_slice(session, post_type, start, end, slice_dir, args.pace))
         unique = {str(r.get("id")): r for r in records if r.get("id")}
         source_counts[post_type] = len(unique)
