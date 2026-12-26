@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 import gzip
 import json
 import sys
@@ -10,9 +10,22 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from daily_freshness import is_fresh, parse_full_window_max, require_fresh  # noqa: E402
+from daily_freshness import (  # noqa: E402
+    freshness_floor,
+    is_fresh,
+    is_hk_public_holiday,
+    is_hk_working_day,
+    parse_full_window_max,
+    require_fresh,
+)
 from update_hk_daily import (  # noqa: E402
-    date_slices, merge_frames, raw_slice_dir, validate_fresh_frames, validate_snapshot_window, validate_window_args,
+    can_slice_be_empty,
+    date_slices,
+    merge_frames,
+    raw_slice_dir,
+    validate_fresh_frames,
+    validate_snapshot_window,
+    validate_window_args,
 )
 
 
@@ -271,7 +284,7 @@ def test_main_does_not_write_output_when_fresh_data_is_stale(tmp_path, monkeypat
     import update_hk_daily as daily
 
     ids = itertools.count()
-    def fake_fetch(_session, post_type, _start, _end, _raw_dir, _pace):
+    def fake_fetch(_session, post_type, _start, _end, _raw_dir, _pace, *, allow_empty=False):
         return [
             {"id": f"{post_type}-{next(ids)}", "analysis_date": "2026-12-03"}
             for _ in range(10)
@@ -400,3 +413,355 @@ def test_zero_result_slice_is_recorded_and_rejected(tmp_path, monkeypatch):
         "query_version": "day30-v1",
         "status": "empty",
     }]
+
+
+def test_can_slice_be_empty_only_for_short_trailing_slices():
+    snapshot = date(2026, 12, 26)
+    for span in range(1, 5):
+        start = snapshot - timedelta(days=span - 1)
+        assert can_slice_be_empty(start, snapshot, snapshot)
+    assert not can_slice_be_empty(date(2026, 12, 22), snapshot, snapshot)  # 5 days
+    assert not can_slice_be_empty(date(2026, 12, 20), snapshot, snapshot)  # 7 days
+    assert not can_slice_be_empty(date(2026, 12, 18), date(2026, 12, 24), snapshot)  # non-trailing 7d
+    assert not can_slice_be_empty(date(2026, 12, 24), date(2026, 12, 25), snapshot)  # non-trailing 2d
+    assert not can_slice_be_empty(date(2026, 12, 27), snapshot, snapshot)  # reversed
+
+
+@pytest.mark.parametrize("post_type", ["Sale", "Rent"])
+def test_fetch_slice_allows_explicit_empty_trailing_slice_and_records_manifest(
+    tmp_path, monkeypatch, post_type
+):
+    import update_hk_daily as daily
+
+    monkeypatch.setattr(daily, "ROOT", tmp_path)
+    monkeypatch.setattr(daily, "request_json", lambda *_args, **_kwargs: {"count": 0, "data": []})
+    raw_dir = tmp_path / "raw"
+    rows = daily.fetch_slice(
+        object(),
+        post_type,
+        date(2026, 12, 25),
+        date(2026, 12, 26),
+        raw_dir,
+        0,
+        allow_empty=True,
+    )
+    assert rows == []
+    manifest = pd.read_csv(raw_dir / "manifest.csv")
+    assert manifest[["post_type", "day", "query_version", "count", "status"]].to_dict("records") == [{
+        "post_type": post_type,
+        "day": "Day30",
+        "query_version": "day30-v1",
+        "count": 0,
+        "status": "empty",
+    }]
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        None,
+        [],
+        {},
+        {"count": None, "data": []},
+        {"count": -1, "data": []},
+        {"count": True, "data": []},
+        {"count": "0", "data": []},
+        {"count": 0},
+        {"count": 0, "data": None},
+        {"count": 0, "data": [{"id": "unexpected"}]},
+    ],
+)
+def test_fetch_slice_rejects_malformed_count_payload_even_when_allow_empty(
+    tmp_path, monkeypatch, bad_payload
+):
+    import update_hk_daily as daily
+
+    monkeypatch.setattr(daily, "ROOT", tmp_path)
+    monkeypatch.setattr(daily, "request_json", lambda *_args, **_kwargs: bad_payload)
+    with pytest.raises(RuntimeError):
+        daily.fetch_slice(
+            object(),
+            "Sale",
+            date(2026, 12, 25),
+            date(2026, 12, 26),
+            tmp_path / "raw",
+            0,
+            allow_empty=True,
+        )
+
+
+def test_freshness_floor_skips_hk_weekends_and_public_holidays():
+    # Normal weekend: Sun Dec 20 and Mon Dec 21 accept Fri Dec 18, reject Thu Dec 17
+    assert freshness_floor(date(2026, 12, 20), 1) == date(2026, 12, 18)
+    assert freshness_floor(date(2026, 12, 21), 1) == date(2026, 12, 18)
+    assert is_fresh(date(2026, 12, 18), date(2026, 12, 20), max_lag_days=1)
+    assert not is_fresh(date(2026, 12, 17), date(2026, 12, 20), max_lag_days=1)
+    # Tue Dec 22 immediately requires Mon Dec 21
+    assert freshness_floor(date(2026, 12, 22), 1) == date(2026, 12, 21)
+    assert not is_fresh(date(2026, 12, 18), date(2026, 12, 22), max_lag_days=1)
+
+    # Christmas 2026 (Fri Dec 25, Sat Dec 26, Sun Dec 27): floor stays at Thu Dec 24 through Mon Dec 28
+    assert is_hk_public_holiday(date(2026, 12, 25))
+    assert not is_hk_working_day(date(2026, 12, 25))
+    assert not is_hk_working_day(date(2026, 12, 26))
+    for snap in (date(2026, 12, 25), date(2026, 12, 26), date(2026, 12, 27), date(2026, 12, 28)):
+        assert freshness_floor(snap, 1) == date(2026, 12, 24)
+        assert is_fresh(date(2026, 12, 24), snap, max_lag_days=1)
+        assert not is_fresh(date(2026, 12, 23), snap, max_lag_days=1)
+    assert freshness_floor(date(2026, 12, 29), 1) == date(2026, 12, 28)
+
+    # Easter + Ching Ming 2026 (Fri Apr 3 .. Tue Apr 7 off -> floor is Thu Apr 2 through Wed Apr 8)
+    for snap in (
+        date(2026, 4, 3),
+        date(2026, 4, 4),
+        date(2026, 4, 5),
+        date(2026, 4, 6),
+        date(2026, 4, 7),
+        date(2026, 4, 8),
+    ):
+        assert freshness_floor(snap, 1) == date(2026, 4, 2)
+    assert freshness_floor(date(2026, 4, 9), 1) == date(2026, 4, 8)
+
+    # Lunar New Year 2026 (Tue Feb 17 .. Thu Feb 19) & 2027 (Sat Feb 6 .. Tue Feb 9)
+    assert freshness_floor(date(2026, 2, 20), 1) == date(2026, 2, 16)
+    assert freshness_floor(date(2027, 2, 10), 1) == date(2027, 2, 5)
+
+    # Future year fallback (2028 Easter: Fri Apr 14 .. Mon Apr 17; Christmas Mon Dec 25 .. Tue Dec 26)
+    assert freshness_floor(date(2028, 4, 18), 1) == date(2028, 4, 13)
+    assert freshness_floor(date(2028, 12, 27), 1) == date(2028, 12, 22)
+
+
+def test_guard_treats_holiday_published_cutoff_as_fresh_and_idempotent():
+    from daily_freshness import map_fresh_cutoff, should_refresh
+
+    payload = {
+        "fresh_date_max": "2026-12-24",
+        "fresh_date_max_by_type": {"Sale": "2026-12-24", "Rent": "2026-12-25"},
+        "full_window": "1990-01-12 ~ 2026-12-25",
+    }
+    cutoff = map_fresh_cutoff(payload, today=date(2026, 12, 26))
+    assert cutoff == date(2026, 12, 24)
+    assert not should_refresh(
+        today=date(2026, 12, 26),
+        build_date=date(2026, 12, 26),
+        asset_date=date(2026, 12, 26),
+        data_date=cutoff,
+    )
+    # Next operating day's follower (Tue Dec 29) requires Mon Dec 28 -> must refresh
+    assert map_fresh_cutoff(payload, today=date(2026, 12, 29)) is None
+
+
+def _stub_build_dataframe(records: list[dict]) -> pd.DataFrame:
+    if not records:
+        return pd.DataFrame()
+    return pd.DataFrame([
+        {
+            "source_record_id": row["id"],
+            "analysis_date": pd.Timestamp(row["analysis_date"]),
+            "registration_date": pd.Timestamp(row["analysis_date"]),
+            "listing_type": row["listing_type"],
+            "data_source": "AC",
+            "estate_name": "Estate A",
+            "bldg_grp_id": "G1",
+        }
+        for row in records
+    ])
+
+
+def test_main_succeeds_on_holiday_empty_trailing_slice_for_sale_and_rent(tmp_path, monkeypatch):
+    import update_hk_daily as daily
+
+    def fake_request(_session, payload):
+        post_type = payload["postType"]
+        start = payload["insOrRegDateTimeRange"]["start"]
+        end = payload["insOrRegDateTimeRange"]["end"]
+        # Both Sale and Rent return explicit 0 on the Christmas trailing 2-day slice
+        if start == "2026-12-25" and end == "2026-12-26":
+            return {"count": 0, "data": []}
+        listing_type = "sale" if post_type == "Sale" else "rent"
+        rows = [
+            {
+                "id": f"{post_type}-{start}-{end}-{i}",
+                "analysis_date": end,
+                "listing_type": listing_type,
+            }
+            for i in range(4)
+        ]
+        if payload["size"] == 1:
+            return {"count": len(rows), "data": rows[:1]}
+        return {"count": len(rows), "data": rows}
+
+    out = tmp_path / "latest.parquet"
+    summary_dir = tmp_path / "data/normalized/centaline"
+    summary_dir.mkdir(parents=True)
+    monkeypatch.setattr(daily, "ROOT", tmp_path)
+    monkeypatch.setattr(daily, "RAW_ROOT", tmp_path / "data/raw/centaline/daily")
+    monkeypatch.setattr(daily, "LATEST_SUMMARY", summary_dir / "transactions_full_latest.summary.json")
+    monkeypatch.setattr(daily, "request_json", fake_request)
+    monkeypatch.setattr(daily, "build_dataframe", _stub_build_dataframe)
+    monkeypatch.setattr(daily, "load_base", lambda _path: pd.DataFrame())
+    monkeypatch.setattr(daily, "hk_today", lambda: date(2026, 12, 26))
+    monkeypatch.setattr(sys, "argv", [
+        "update_hk_daily.py",
+        "--snapshot", "2026-12-26",
+        "--days", "30",
+        "--chunk-days", "7",
+        "--pace", "0",
+        "--out", str(out),
+    ])
+    assert daily.main() == 0
+    assert out.exists()
+    summary = json.loads((summary_dir / "transactions_full_latest.summary.json").read_text())
+    assert summary["fresh_date_max"] == "2026-12-24"
+    assert summary["fresh_date_max_by_type"] == {"Sale": "2026-12-24", "Rent": "2026-12-24"}
+    assert summary["source_unique_records"] == {"Sale": 16, "Rent": 16}
+
+
+def test_main_rejects_empty_non_trailing_7day_slice(tmp_path, monkeypatch):
+    import update_hk_daily as daily
+
+    def fake_request(_session, payload):
+        start = payload["insOrRegDateTimeRange"]["start"]
+        end = payload["insOrRegDateTimeRange"]["end"]
+        if start == "2026-12-11" and end == "2026-12-17":
+            return {"count": 0, "data": []}
+        rows = [
+            {"id": f"{payload['postType']}-{start}-{i}", "analysis_date": end, "listing_type": "sale"}
+            for i in range(4)
+        ]
+        if payload["size"] == 1:
+            return {"count": len(rows), "data": rows[:1]}
+        return {"count": len(rows), "data": rows}
+
+    out = tmp_path / "latest.parquet"
+    monkeypatch.setattr(daily, "ROOT", tmp_path)
+    monkeypatch.setattr(daily, "RAW_ROOT", tmp_path / "data/raw/centaline/daily")
+    monkeypatch.setattr(daily, "request_json", fake_request)
+    monkeypatch.setattr(daily, "build_dataframe", _stub_build_dataframe)
+    monkeypatch.setattr(daily, "load_base", lambda _path: pd.DataFrame())
+    monkeypatch.setattr(daily, "hk_today", lambda: date(2026, 12, 26))
+    monkeypatch.setattr(sys, "argv", [
+        "update_hk_daily.py",
+        "--snapshot", "2026-12-26",
+        "--days", "30",
+        "--chunk-days", "7",
+        "--pace", "0",
+        "--out", str(out),
+    ])
+    with pytest.raises(RuntimeError, match="Sale 2026-12-11\\.\\.2026-12-17 returned zero records"):
+        daily.main()
+    assert not out.exists()
+
+
+def test_main_rejects_all_zero_short_window(tmp_path, monkeypatch):
+    import update_hk_daily as daily
+
+    out = tmp_path / "latest.parquet"
+    monkeypatch.setattr(daily, "ROOT", tmp_path)
+    monkeypatch.setattr(daily, "RAW_ROOT", tmp_path / "data/raw/centaline/daily")
+    monkeypatch.setattr(daily, "request_json", lambda *_args, **_kwargs: {"count": 0, "data": []})
+    monkeypatch.setattr(daily, "build_dataframe", _stub_build_dataframe)
+    monkeypatch.setattr(daily, "load_base", lambda _path: pd.DataFrame())
+    monkeypatch.setattr(daily, "hk_today", lambda: date(2026, 12, 26))
+    monkeypatch.setattr(sys, "argv", [
+        "update_hk_daily.py",
+        "--snapshot", "2026-12-26",
+        "--days", "4",
+        "--chunk-days", "4",
+        "--pace", "0",
+        "--out", str(out),
+    ])
+    with pytest.raises(RuntimeError, match="no usable records"):
+        daily.main()
+    assert not out.exists()
+
+
+def test_main_still_rejects_stale_workday_when_trailing_slice_is_empty(tmp_path, monkeypatch):
+    import update_hk_daily as daily
+
+    # Fri 2026-12-11 (normal workday): trailing slice 2026-12-10..2026-12-11 is empty,
+    # leaving max analysis_date = 2026-12-09 which violates the Thu 2026-12-10 floor.
+    def fake_request(_session, payload):
+        post_type = payload["postType"]
+        start = payload["insOrRegDateTimeRange"]["start"]
+        end = payload["insOrRegDateTimeRange"]["end"]
+        if start == "2026-12-10" and end == "2026-12-11":
+            return {"count": 0, "data": []}
+        listing_type = "sale" if post_type == "Sale" else "rent"
+        rows = [
+            {
+                "id": f"{post_type}-{start}-{i}",
+                "analysis_date": end,
+                "listing_type": listing_type,
+            }
+            for i in range(4)
+        ]
+        if payload["size"] == 1:
+            return {"count": len(rows), "data": rows[:1]}
+        return {"count": len(rows), "data": rows}
+
+    out = tmp_path / "latest.parquet"
+    monkeypatch.setattr(daily, "ROOT", tmp_path)
+    monkeypatch.setattr(daily, "RAW_ROOT", tmp_path / "data/raw/centaline/daily")
+    monkeypatch.setattr(daily, "request_json", fake_request)
+    monkeypatch.setattr(daily, "build_dataframe", _stub_build_dataframe)
+    monkeypatch.setattr(daily, "load_base", lambda _path: pd.DataFrame())
+    monkeypatch.setattr(daily, "hk_today", lambda: date(2026, 12, 11))
+    monkeypatch.setattr(sys, "argv", [
+        "update_hk_daily.py",
+        "--snapshot", "2026-12-11",
+        "--days", "30",
+        "--chunk-days", "7",
+        "--pace", "0",
+        "--out", str(out),
+    ])
+    with pytest.raises(RuntimeError, match="upstream data is stale"):
+        daily.main()
+    assert not out.exists()
+
+
+def test_main_allows_4day_easter_holiday_trailing_slice(tmp_path, monkeypatch):
+    import update_hk_daily as daily
+
+    # Easter 2026: snapshot=2026-04-06 with chunk_days=13 -> slices [Mar 8..20, Mar 21..Apr 2, Apr 3..Apr 6 (4d)]
+    def fake_request(_session, payload):
+        post_type = payload["postType"]
+        start = payload["insOrRegDateTimeRange"]["start"]
+        end = payload["insOrRegDateTimeRange"]["end"]
+        if start == "2026-04-03" and end == "2026-04-06":
+            return {"count": 0, "data": []}
+        listing_type = "sale" if post_type == "Sale" else "rent"
+        rows = [
+            {
+                "id": f"{post_type}-{start}-{i}",
+                "analysis_date": end,
+                "listing_type": listing_type,
+            }
+            for i in range(6)
+        ]
+        if payload["size"] == 1:
+            return {"count": len(rows), "data": rows[:1]}
+        return {"count": len(rows), "data": rows}
+
+    out = tmp_path / "latest.parquet"
+    summary_dir = tmp_path / "data/normalized/centaline"
+    summary_dir.mkdir(parents=True)
+    monkeypatch.setattr(daily, "ROOT", tmp_path)
+    monkeypatch.setattr(daily, "RAW_ROOT", tmp_path / "data/raw/centaline/daily")
+    monkeypatch.setattr(daily, "LATEST_SUMMARY", summary_dir / "transactions_full_latest.summary.json")
+    monkeypatch.setattr(daily, "request_json", fake_request)
+    monkeypatch.setattr(daily, "build_dataframe", _stub_build_dataframe)
+    monkeypatch.setattr(daily, "load_base", lambda _path: pd.DataFrame())
+    monkeypatch.setattr(daily, "hk_today", lambda: date(2026, 4, 6))
+    monkeypatch.setattr(sys, "argv", [
+        "update_hk_daily.py",
+        "--snapshot", "2026-04-06",
+        "--days", "30",
+        "--chunk-days", "13",
+        "--pace", "0",
+        "--out", str(out),
+    ])
+    assert daily.main() == 0
+    assert out.exists()
+    summary = json.loads((summary_dir / "transactions_full_latest.summary.json").read_text())
+    assert summary["fresh_date_max"] == "2026-04-02"

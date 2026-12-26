@@ -34,7 +34,7 @@ jobs:
     outputs:
       run: ${{ steps.check.outputs.run }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Check whether today is already published
         id: check
@@ -119,9 +119,9 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment_fallback.outputs.page_url || steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           cache: pip
@@ -216,9 +216,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@v6
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         id: pages_upload
         with:
           name: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
@@ -258,7 +258,7 @@ jobs:
 
       - name: Deploy refreshed map to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
         continue-on-error: true
         with:
           artifact_name: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
@@ -266,7 +266,7 @@ jobs:
       - name: Fallback Pages deployment via API
         id: deployment_fallback
         if: steps.deployment.outcome == 'failure' && steps.deployment.outputs.page_url == ''
-        uses: actions/github-script@v7
+        uses: actions/github-script@v8
         env:
           ARTIFACT_ID: ${{ steps.pages_upload.outputs.artifact_id }}
         with:

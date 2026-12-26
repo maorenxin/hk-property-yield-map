@@ -49,6 +49,7 @@ HEADERS = {
 PAGE_SIZE = 100
 DAY_ENUM = "Day30"
 DAILY_QUERY_VERSION = "day30-v1"
+MAX_EMPTY_TRAILING_SLICE_DAYS = 4
 RETRIES = 5
 
 
@@ -116,6 +117,46 @@ def date_slices(end: date, days: int, chunk_days: int) -> list[tuple[date, date]
     return out
 
 
+def can_slice_be_empty(
+    start: date,
+    end: date,
+    snapshot: date,
+    *,
+    max_days: int = MAX_EMPTY_TRAILING_SLICE_DAYS,
+) -> bool:
+    """Allow an explicit zero-record response only on a short trailing slice.
+
+    Hong Kong weekends and multi-day public holidays (Christmas, Lunar New Year,
+    Easter) routinely produce zero Sale (and occasionally Rent) filings across
+    the final 1-4 days ending at ``snapshot``.  Older slices and longer chunks
+    (such as a 7-day slice) still fail closed if they return zero records.
+    """
+    if end != snapshot or start > end or max_days < 1:
+        return False
+    return (end - start).days + 1 <= max_days
+
+
+def parse_count_response(blob: object, post_type: str, start: date, end: date) -> int:
+    """Strictly validate the Centaline count response before trusting zero."""
+    if not isinstance(blob, dict):
+        raise RuntimeError(
+            f"{post_type} {start}..{end} returned non-object count payload: {type(blob).__name__}"
+        )
+    raw_count = blob.get("count")
+    if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 0:
+        raise RuntimeError(f"{post_type} {start}..{end} returned invalid count={raw_count!r}")
+    raw_data = blob.get("data")
+    if not isinstance(raw_data, list):
+        raise RuntimeError(
+            f"{post_type} {start}..{end} returned invalid data payload: {type(raw_data).__name__}"
+        )
+    if raw_count == 0 and raw_data:
+        raise RuntimeError(
+            f"{post_type} {start}..{end} returned count=0 with {len(raw_data)} data rows"
+        )
+    return raw_count
+
+
 def fetch_slice(
     session: requests.Session,
     post_type: str,
@@ -123,6 +164,8 @@ def fetch_slice(
     end: date,
     raw_dir: Path,
     pace: float,
+    *,
+    allow_empty: bool = False,
 ) -> list[dict]:
     count_payload = {
         # Recent Sale data is returned reliably only when the rolling-day
@@ -137,7 +180,7 @@ def fetch_slice(
         "insOrRegDateTimeRange": {"start": str(start), "end": str(end)},
     }
     count_blob = request_json(session, count_payload)
-    count = int(count_blob.get("count") or 0)
+    count = parse_count_response(count_blob, post_type, start, end)
     pages = (count + PAGE_SIZE - 1) // PAGE_SIZE
     if pages > 100:
         raise RuntimeError(
@@ -159,6 +202,12 @@ def fetch_slice(
             "sha256": "",
             "status": "empty",
         }]).to_csv(raw_dir / "manifest.csv", index=False)
+        if allow_empty:
+            print(
+                f"{post_type} {start}..{end}: 0 records (allowed empty trailing slice)",
+                flush=True,
+            )
+            return []
         raise RuntimeError(f"{post_type} {start}..{end} returned zero records; refusing incomplete window")
     rows: list[dict] = []
     manifest_rows: list[dict] = []
@@ -353,7 +402,17 @@ def main() -> int:
         records: list[dict] = []
         for start, end in date_slices(snapshot, args.days, args.chunk_days):
             slice_dir = raw_slice_dir(raw_root, post_type, start, end)
-            records.extend(fetch_slice(session, post_type, start, end, slice_dir, args.pace))
+            records.extend(
+                fetch_slice(
+                    session,
+                    post_type,
+                    start,
+                    end,
+                    slice_dir,
+                    args.pace,
+                    allow_empty=can_slice_be_empty(start, end, snapshot),
+                )
+            )
         unique = {str(r.get("id")): r for r in records if r.get("id")}
         source_counts[post_type] = len(unique)
         all_records.extend(unique.values())
